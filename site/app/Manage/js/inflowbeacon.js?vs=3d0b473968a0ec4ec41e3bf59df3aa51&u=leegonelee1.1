@@ -1,0 +1,216 @@
+/**
+ * 유입 광고매체(cafe_mkt) 비콘 발사
+ *
+ *  - 접속통계 V3(weblog/eclog 비콘) 종료 대응. 광고매체 결정/영속은 캐시되는 진입 페이지가 아니라
+ *    uncached 비콘(/exec/front/inflow/main, appInflowFrontExecMain)에서 수행한다.
+ *  - 모든 사용자 공통의 "정적 발사 스크립트"라 진입 페이지가 HRPCS 캐시되어도 오염되지 않는다.
+ *    아래 게이트는 전부 클라이언트 런타임 값(location/referrer/UA)만 보므로 이 전제를 깨지 않는다.
+ *  - 접속통계 수집기(weblog.js)와 무관한 별도 수집기다.
+ *
+ * @see https://jira.simplexi.com/browse/ECHOSTING-618344 (도입)
+ * @see https://jira.simplexi.com/browse/ECHOSTING-634694 (호출 최소화 게이트)
+ */
+(function () {
+    try {
+        // 중복 발사 가드 — 스크립트가 2회 이상 로드돼도 1회만 발사
+        if (window.__ecInflowBeaconFired === true) {
+            return;
+        }
+        window.__ecInflowBeaconFired = true;
+
+        // top-frame 한정 — iframe 내부(위젯/임베드)는 유입 랜딩이 아니다
+        if (window.self !== window.top) {
+            return;
+        }
+
+        /*
+         * 미리보기 제외 — 스킨 편집 미리보기는 실 유입이 아니다.
+         *
+         * PHP(setInflowBeaconJs)가 아니라 여기서 판정한다. 진입 페이지는 HRPCS 캐시 대상이고
+         * 최소한 메인 페이지는 쿼리스트링이 캐시 키에서 빠지므로(`/?cb=랜덤` 도 x-cache: HIT),
+         * PHP 에서 걸러내면 미리보기 응답이 공유 캐시를 채워 실사용자 전원이 비콘 없는 페이지를
+         * 받게 된다. JS 는 캐시되더라도 매 사용자 브라우저에서 실행되므로 그 오염이 없다.
+         *
+         * 편집기가 미리보기 URL 과 그 안의 링크에 PREVIEW_SDE=1 을 전파한다
+         * (app/Editor/Resource/js/View/Preview.js, appBoardUtilDataList.php).
+         * libRoute::isSkinPreview() 의 HTTP_EC_URI_SKIN_CODE 헤더 분기는 JS 가 볼 수 없어
+         * 커버하지 않는다 (기존 PHP 게이트도 PREVIEW_SDE 만 봤으므로 현행 대비 손실 없음).
+         */
+        if (/[?&]PREVIEW_SDE=1/i.test(location.search) === true) {
+            return;
+        }
+
+        /*
+         * 봇 제외 — 광고매체 attribution 에 봇 트래픽은 무의미하다.
+         *
+         * 봇은 referer 없이 URL 을 직접 찍으므로 아래 신호 게이트의 "내부 회유" 조건에 걸리지 않아
+         * 매 페이지 발사된다. 크롤러가 수천 페이지를 돌면 그대로 수천 호출이라 여기서 끊는다.
+         *
+         * [MUST] 목록은 lib/Inflow/libInflowLoadblock.php 의 $aBotUserAgent 와 항상 동일하게 유지한다.
+         *   순서까지 원본과 맞춰 줄 단위 대조가 되게 둔다. 한쪽만 고치면 판정이 어긋난다.
+         *   - 여기(JS)  : 호출 자체를 막는다. JS 를 실행하는 봇에만 걸린다.
+         *   - 서버(lib) : JS 우회(직접 POST)를 막는다. 최종 방어선.
+         */
+        var A_BOT = [
+            'X-SIMPLEXI-'
+            , 'Daum(oa)?\\/4\\.1'
+            , 'Baiduspider-render'
+            , 'AdsBot-Naver'
+            , 'AdsBot-Google'
+            , 'pyspider'
+            , 'wkhtmltoimage'
+            , 'PhantomJS'
+            , 'YandexBot'
+            , 'KISA Privacy Incident Response System'
+            , 'HubSpot Webcrawler'
+            , 'AmazonProductDiscovery'
+            , 'AmazonSellerInitiatedListing'
+            , 'HeadlessChrome'
+            , 'BingPreview'
+            , 'Bytespider'
+            , 'Googlebot'
+            , 'NaverBot'
+            , 'NHN Corp'
+            , 'msnbot'
+            , 'WebAuto'
+            , 'http:\\/\\/help\\.naver\\.com\\/robots\\/'
+            , 'Yeti'
+            , 'Slurp'
+            , 'bingbot'
+            , 'facebookexternalhit'
+            , 'DotBot'
+            , 'PetalBot'
+            , 'Adsbot'
+            , 'MojeekBot'
+            , 'applebot'
+        ];
+        var RE_BOT = new RegExp('(' + A_BOT.join('|') + ')', 'i');
+        if (RE_BOT.test(navigator.userAgent) === true) {
+            return;
+        }
+
+        /**
+         * 랜딩 URL 신호 — 서버 libInflowResolver::resolve() 가 rloc 에서 보는 파라미터
+         *   cafe_mkt(0순위) / utm_*(1순위+강제매핑) / remind_id·push_code(3순위)
+         *   / k_media(kakao_sa 강제매핑) / sbpm(naver_ks 세분화)
+         * 서버가 실제로 채택하지 않는 조합(utm_source 없는 utm_medium 등)도 포함한다.
+         * 과발사는 현행과 같고 과차단만이 회귀이므로, 판정은 항상 발사 쪽으로 기운다.
+         */
+        var RE_LOC_SIGNAL = /[?&](cafe_mkt|utm_source|utm_medium|utm_campaign|utm_content|remind_id|push_code|k_media|sbpm)=/i;
+
+        /** cafe24plus 앱(2순위). UA 초기화 케이스의 쿠키 폴백은 HttpOnly 라 클라가 못 읽는다 — 아래 주석 참고 */
+        var RE_UA_SIGNAL = /Cafe24Plus/i;
+
+        /**
+         * referer 가 자기 도메인인지 (= 사이트 내부 회유)
+         * 빈 referer(직접 진입 / referrer-policy 차단)는 내부로 단정하지 않는다 → 발사한다.
+         *
+         * @param {string} sRef document.referrer
+         * @return {boolean} 내부 회유면 true
+         */
+        function isInternalReferrer(sRef) {
+            if (!sRef) {
+                return false;
+            }
+            try {
+                var oAnchor = document.createElement('a');
+                oAnchor.href = sRef;
+                return (oAnchor.hostname === location.hostname);
+            } catch (e) {
+                return false;
+            }
+        }
+
+        var sRloc = location.href;
+        var sRref = document.referrer;
+
+        /*
+         * 신호 게이트 — "서버에 물어볼 이유가 있는가" 를 판정한다.
+         *
+         *   미발사 = (판정 재료 없음) AND (내부 회유)
+         *            = ① ② 둘 다 없음   +   ③ referer 가 자기 도메인
+         *
+         *   ① 랜딩 URL 신호   ② cafe24plus 앱 UA   ③ 내부 회유 여부
+         *
+         * weblog 과 목적이 달라서 가능한 최적화다.
+         *   weblog : 페이지뷰 집계가 목적이라 매 페이지 발사가 필요하다.
+         *   inflow : 랜딩 1회 attribution 이 목적이라, 신호 없는 내부 회유는 서버가 100% 빈손이다.
+         *
+         * [referer 의 신호는 보지 않는다]
+         *   서버는 rref 에서도 강제매핑(k_media / dcollection / youtube / chatgpt / claude / gemini)을
+         *   판정하지만, 그 경로가 유일한 기회가 되는 건 "랜딩에서 비콘을 못 쐈을 때" 뿐이다.
+         *     - 랜딩 페이지 미커버 : setInflowBeaconJs 가 Front Hybrid 훅이라 전 프론트 페이지를 커버한다.
+         *     - 랜딩 비콘 실패     : 실패한 사용자는 대개 즉시 이탈이라 주문까지 가지 않아 attribution 이 무의미하다.
+         *   referer 가 외부인 경우는 ③ 이 이미 발사시키므로, referer 신호 검사는 랜딩 직후 첫 클릭을
+         *   중복 호출하게 만들 뿐이었다. (ECHOSTING-634694)
+         *
+         * cafe24plus 앱의 UA 초기화 케이스(ECHOSTING-437231 / 459719)는 서버가 HttpOnly 쿠키
+         * (EC_MOBILE_PLUS_APP) 로 폴백 판정하므로 클라가 단독으로 판단할 수 없다. 다만 앱 첫 진입은
+         * referer 가 비어 조건 ③ 으로 항상 발사되고 거기서 ec_cafe_mkt 가 심어지므로, 이후 내부 회유가
+         * 차단돼도 attribution 손실이 없다.
+         * fb_external_id, fb_event_id, siteLT 쿠키가 없으면 inflow 비콘을 호출해줘야 함. 
+         */
+        if (RE_LOC_SIGNAL.test(sRloc) === false
+            && RE_UA_SIGNAL.test(navigator.userAgent) === false
+            && isInternalReferrer(sRref) === true
+            && document.cookie.includes('fb_external_id') === true
+            && document.cookie.includes('fb_event_id') === true
+        ) {
+            return;
+        }
+
+        var sUrl = '/exec/front/inflow/main';
+        var sBody = 'rloc=' + encodeURIComponent(sRloc)
+                  + '&rref=' + encodeURIComponent(sRref);
+
+        // 접속통계 iframe 이관: 쿠키가 없는 경우에만 sessionStorage 값을 비콘에 실어 전달한다.
+        // 전송 조건은 weblog.js 와 동일하게 "쿠키 우선, 부재 시 sessionStorage" 규칙을 따른다.
+        // u 파싱은 URLSearchParams 미지원 브라우저를 고려해 별도 try/catch 로 격리한다.
+        // 파싱이 실패해도 external_id/event_id 수집은 계속 진행되어야 한다.
+        // @see https://jira.simplexi.com/browse/ECHOSTING-632441
+        var sMid = '';
+        var sShopNo = '';
+        try {
+            if (document.currentScript && document.currentScript.src) {
+                var sSrc = document.currentScript.src;
+                var sUnit = '';
+                if (typeof URLSearchParams === 'function') {
+                    sUnit = new URLSearchParams(sSrc.split('?')[1]).get('u') || '';
+                } else {
+                    var aMatch = sSrc.match(/[?&]u=([^&]*)/);
+                    sUnit = aMatch ? decodeURIComponent(aMatch[1]) : '';
+                }
+                var aUnit = sUnit.split('.');
+                sMid = aUnit[0] || '';
+                sShopNo = aUnit[1] || '';
+            }
+        } catch (eUnit) {
+            sMid = '';
+            sShopNo = '';
+        }
+
+        if (!document.cookie.includes('fb_external_id') && sessionStorage.getItem('fb_external_id')) {
+            sBody += '&ca_external_id=' + encodeURIComponent(sessionStorage.getItem('fb_external_id'));
+        }
+        if (!document.cookie.includes('fb_event_id') && sessionStorage.getItem('fb_event_id')) {
+            sBody += '&ca_event_id=' + encodeURIComponent(sessionStorage.getItem('fb_event_id'));
+        }
+        if (!document.cookie.includes('siteLT') && sMid !== '' && sShopNo !== '') {
+            var sSiteLt = sessionStorage.getItem('siteLT_' + sMid + '_' + sShopNo);
+            if (sSiteLt) {
+                // ca_shop_no 는 서버에서 현재 요청 몰과의 일치를 재검증하기 위해 함께 보낸다.
+                sBody += '&ca_sitelt=' + encodeURIComponent(sSiteLt)
+                       + '&ca_shop_no=' + encodeURIComponent(sShopNo);
+            }
+        }
+
+        if (navigator.sendBeacon) {
+            navigator.sendBeacon(sUrl, new Blob([sBody], {type: 'application/x-www-form-urlencoded'}));
+        } else {
+            var oXhr = new XMLHttpRequest();
+            oXhr.open('POST', sUrl, true);
+            oXhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
+            oXhr.send(sBody);
+        }
+    } catch (e) {}
+})();
